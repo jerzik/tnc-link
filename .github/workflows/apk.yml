@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -31,3 +31,15 @@ jobs:
         with:
           name: TncLink-${{ steps.apk.outputs.ver }}
           path: TncLink-${{ steps.apk.outputs.ver }}.apk
+      - name: Uložit APK do větve apk (pro web jerzik.cz/cnc)
+        if: github.ref == 'refs/heads/main'
+        env:
+          VER: ${{ steps.apk.outputs.ver }}
+        run: |
+          mkdir -p /tmp/apk && cp "TncLink-$VER.apk" /tmp/apk/TncLink.apk
+          echo "$VER" > /tmp/apk/VERSION
+          cd /tmp/apk
+          git init -q -b apk
+          git -c user.name="github-actions" -c user.email="github-actions@users.noreply.github.com" add -A
+          git -c user.name="github-actions" -c user.email="github-actions@users.noreply.github.com" commit -qm "APK $VER"
+          git push -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" apk
