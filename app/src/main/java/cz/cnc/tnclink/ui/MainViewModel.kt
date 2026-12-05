@@ -186,7 +186,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun selectProfile(id: String) {
         if (_ui.value.conn != ConnState.DISCONNECTED) disconnect()
         store.selectedId = id
-        _ui.update { it.copy(selectedId = id) }
+        // seznam souborů patří k právě připojenému stroji – při změně profilu ho nenechávat
+        _ui.update { it.copy(selectedId = id, remoteEntries = emptyList(), remotePath = "", drives = emptyList(), control = null) }
     }
 
     fun saveProfile(p: MachineProfile) {
@@ -218,7 +219,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun connect() {
         val p = _ui.value.profile ?: return
         if (_ui.value.conn != ConnState.DISCONNECTED) return
-        _ui.update { it.copy(conn = ConnState.CONNECTING, status = "Připojuji ${p.connectionText}…") }
+        // Pozůstatek předchozího spojení (třeba jiný stroj) zavřít a vyčistit,
+        // aby se v seznamu nikdy neukázal obsah naposledy připojeného řízení.
+        closeLink()
+        session++
+        _ui.update {
+            it.copy(conn = ConnState.CONNECTING, status = "Připojuji ${p.connectionText}…", control = null,
+                linkDescription = "", remoteEntries = emptyList(), remotePath = "", drives = emptyList())
+        }
         launchIo {
             if (p.link == LinkType.USB && p.protocol == Protocol.LSV2_TCP) {
                 _ui.update { it.copy(conn = ConnState.DISCONNECTED) }
@@ -256,22 +264,31 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             } catch (e: Exception) {
                 l.close()
                 link = null; lsv2 = null; text = null
-                _ui.update { it.copy(conn = ConnState.DISCONNECTED) }
+                _ui.update { it.copy(conn = ConnState.DISCONNECTED, remoteEntries = emptyList(), remotePath = "", drives = emptyList()) }
                 throw e
             }
         }
     }
 
-    fun disconnect() {
+    /** Pořadové číslo spojení – výsledky z dřívějšího spojení se do UI nezapíšou. */
+    @Volatile private var session = 0
+
+    /** Zavře případné staré spojení (bez změny UI). */
+    private fun closeLink() {
         text?.cancelled = true
-        currentJob?.cancel()
         val l = link
         val c = lsv2
         link = null; lsv2 = null; text = null
-        viewModelScope.launch(Dispatchers.IO) {
+        if (l != null) viewModelScope.launch(Dispatchers.IO) {
             runCatching { c?.logout() }
-            l?.close()
+            runCatching { l.close() }
         }
+    }
+
+    fun disconnect() {
+        currentJob?.cancel()
+        closeLink()
+        session++
         _ui.update {
             it.copy(conn = ConnState.DISCONNECTED, busy = false, progress = null, control = null, linkDescription = "",
                 remoteEntries = emptyList(), remotePath = "", drives = emptyList(), status = "Odpojeno")
@@ -292,7 +309,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 } catch (e: Exception) {
                     status("Chyba: ${e.message ?: e.javaClass.simpleName}")
                     if (link?.isConnected != true && _ui.value.conn == ConnState.CONNECTED) {
-                        _ui.update { it.copy(conn = ConnState.DISCONNECTED) }
+                        // spojení se ztratilo – zahodit i seznam, jinak by zůstal viset do dalšího připojení
+                        closeLink()
+                        session++
+                        _ui.update {
+                            it.copy(conn = ConnState.DISCONNECTED, control = null, linkDescription = "",
+                                remoteEntries = emptyList(), remotePath = "", drives = emptyList())
+                        }
                     }
                 } finally {
                     _ui.update { it.copy(busy = false, progress = null) }
@@ -307,11 +330,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun refreshRemoteLocked() {
         val c = lsv2 ?: return
+        val mySession = session
         val path = runCatching { c.currentDirectory() }.getOrDefault("").ifEmpty { _ui.value.remotePath }
-        val entries = c.listDirectory()
-            .filter { it.name != "." && it.name != ".." && !it.isHidden }
-            .sortedWith(compareBy<RemoteEntry>({ !it.isDirectory }, { it.name.lowercase() }))
-        _ui.update { it.copy(remotePath = path, remoteEntries = entries) }
+        val entries = try {
+            c.listDirectory()
+        } catch (e: Exception) {
+            // nečitelný výpis: radši prázdný seznam než obsah jiného adresáře / stroje
+            if (mySession == session && c === lsv2) _ui.update { it.copy(remotePath = path, remoteEntries = emptyList()) }
+            throw e
+        }
+        val shown = visibleEntries(entries)
+        if (mySession != session || c !== lsv2) return // mezitím odpojeno / jiné spojení
+        _ui.update { it.copy(remotePath = path, remoteEntries = shown) }
+        info("Výpis $path: ${shown.count { it.isDirectory }} adresářů, ${shown.count { !it.isDirectory }} souborů")
     }
 
     /**
@@ -570,6 +601,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     companion object {
+        /** Položky k zobrazení: bez . / .. a skrytých, bez duplicit (LazyColumn klíčuje podle jména), adresáře první. */
+        fun visibleEntries(entries: List<RemoteEntry>): List<RemoteEntry> =
+            entries.asSequence()
+                .filter { it.name.isNotBlank() && it.name != "." && it.name != ".." && !it.isHidden }
+                .distinctBy { it.name }
+                .sortedWith(compareBy<RemoteEntry>({ !it.isDirectory }, { it.name.lowercase() }))
+                .toList()
+
         fun joinRemote(dir: String, name: String): String =
             if (dir.isEmpty()) name else if (dir.endsWith("\\") || dir.endsWith(":")) dir + name else "$dir\\$name"
 
