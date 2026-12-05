@@ -123,6 +123,28 @@ class ProtocolTest {
         assertEquals("MMM", e[1].name); assertTrue(e[1].isDirectory)
     }
 
+    /** Výřez S_DR z TNC 426/430PB (NC 280476 24, 5.12.2026): délka TOOL.T = 0x1012 obsahuje DLE. */
+    @Test
+    fun packedDirEntriesTnc430pbWithDle() {
+        fun e(size: Long, time: Long, attr: Int, name: String): ByteArray {
+            val b = ByteArrayOutputStream()
+            fun u32(v: Long) { b.write((v ushr 24).toInt()); b.write((v ushr 16).toInt()); b.write((v ushr 8).toInt()); b.write(v.toInt()) }
+            u32(size); u32(time); u32(attr.toLong()); b.write(cstr(name))
+            return b.toByteArray()
+        }
+        val block = e(0, 0x5F60A852, 0x40, "CNCPRO") + e(0x1012, 0x6B12A2F6, 0x06, "TOOL.T") +
+            e(0x6E, 0x6B12C03A, 0x00, "TOOL_P.TCH") + e(0x0252, 0x6B12CE00, 0x02, "\$MDI.H")
+        // přes sériový rámec (DLE se zdvojí) a zpět
+        val framed = Lsv2SerialTransport.frame("S_DR".toByteArray() + block, BccMode.DATA_AND_ETX)
+        assertTrue(framed.toList().windowed(2).any { it == listOf<Byte>(0x10, 0x10) })
+        val list = Lsv2Client.splitPackedEntries(block).map { Lsv2Client.decodeDirEntry(it, oldControl = true) }
+        assertEquals(listOf("CNCPRO", "TOOL.T", "TOOL_P.TCH", "\$MDI.H"), list.map { it.name })
+        assertTrue(list[0].isDirectory)
+        assertEquals(0x1012L, list[1].size)
+        val shown = MainViewModel.visibleEntries(list + list[1])
+        assertEquals(listOf("CNCPRO", "\$MDI.H", "TOOL.T", "TOOL_P.TCH"), shown.map { it.name })
+    }
+
     @Test
     fun currentDirectoryParsing() {
         val newer = ByteArray(164) + cstr("TNC:\\nc_prog\\")
